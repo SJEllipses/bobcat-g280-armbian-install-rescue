@@ -140,5 +140,8 @@ Installation completed successfully. You can power off now.
 - 本仓库中的 `.img` 文件使用 Git LFS 存储。克隆前请先执行 `git lfs install`，
   或者直接从 GitHub 下载对应文件。
 
-### 2.4 AI
+## 3. AI
 - 本仓库在 AI 的协助下完成。
+
+## 4. Notes
+- 相关 issue: [G280: Board does not boot after armbian-install to eMMC](https://github.com/sicXnull/Bobcat-Armbian/issues/18)

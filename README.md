@@ -146,5 +146,8 @@ BL31 output shown above, use the rescue procedure below.
 - The `.img` files in this repository are stored with Git LFS. Run `git lfs install`
   before cloning, or download the files directly from GitHub.
 
-### 2.4 AI
-- This repository is built with help of AI.
+## 3. AI
+- This repository is built with the help of AI.
+
+## 4. Notes
+- Related issue: [G280: Board does not boot after armbian-install to eMMC](https://github.com/sicXnull/Bobcat-Armbian/issues/18)
