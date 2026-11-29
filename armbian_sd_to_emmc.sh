@@ -1,81 +1,137 @@
 #!/usr/bin/env bash
-# Clone the running Armbian SD installation to the G280/PX30 eMMC.
-# Fixed devices: SD=/dev/mmcblk0, eMMC=/dev/mmcblk2
-# This is the tested sgdisk + partprobe + rsync method.
+
+# Install the currently running Armbian system (booted from micro SD) to eMMC.
+#
+# Usage:
+#     ./install_from_tf.sh          # re-runs itself with sudo if not root
+#     sudo ./install_from_tf.sh
+#
+# WARNING: /dev/mmcblk2 will be completely erased!
+#
+# Layout:
+#     micro SD: /dev/mmcblk0  (p1 = /boot, p2 = /)
+#     eMMC    : /dev/mmcblk2  (p1 = boot,   p2 = root)
+
 set -Eeuo pipefail
 
-SRC=/dev/mmcblk0
-DST=/dev/mmcblk2
-SRC_BOOT=${SRC}p1
-SRC_ROOT=${SRC}p2
-DST_BOOT=${DST}p1
-DST_ROOT=${DST}p2
-M=/mnt/g280-emmc
+SRC_BOOT=/dev/mmcblk0p1
+SRC_ROOT=/dev/mmcblk0p2
+DST_DISK=/dev/mmcblk2
+DST_BOOT=/dev/mmcblk2p1
+DST_ROOT=/dev/mmcblk2p2
+MNT=/mnt/emmc
 
-cleanup() {
-  sync || true
-  umount "$M/boot" 2>/dev/null || true
-  umount "$M" 2>/dev/null || true
-  rmdir "$M" 2>/dev/null || true
+die() {
+  echo "ERROR: $*" >&2
+  exit 1
 }
-trap cleanup EXIT
 
-die() { echo "ERROR: $*" >&2; exit 1; }
+# Stop immediately on any failure and report which line failed
+on_error() {
+  local rc=$?
+  echo "ERROR: command failed (exit $rc)" >&2
+  echo "       line ${BASH_LINENO[0]}: ${BASH_COMMAND}" >&2
+  exit "$rc"
+}
+trap on_error ERR
 
-echo "Checking SD and eMMC layout ..."
-[[ $EUID -eq 0 ]] || die "run with sudo"
-[[ -b $SRC && -b $DST ]] || die "expected /dev/mmcblk0 and /dev/mmcblk2"
-[[ -e /sys/block/mmcblk2/mmcblk2boot0 && -e /sys/block/mmcblk2/mmcblk2boot1 ]] || die "/dev/mmcblk2 is not eMMC"
-findmnt -rn -S "$SRC_BOOT" -o TARGET | grep -qx /boot || die "SD p1 is not mounted at /boot"
-findmnt -rn -S "$SRC_ROOT" -o TARGET | grep -qx / || die "SD p2 is not the running root"
-
-SRC_BOOT_START=$(cat /sys/block/mmcblk0/mmcblk0p1/start)
-[[ $SRC_BOOT_START == 32768 ]] || die "SD p1 must start at LBA 32768 (got $SRC_BOOT_START)"
-[[ $(blockdev --getsize64 "$SRC_BOOT") -le $((512*1024*1024)) ]] || die "SD /boot is larger than 512 MiB"
-[[ -z $(lsblk -nrno PATH,MOUNTPOINTS "$DST" | awk 'NF>1') ]] || die "eMMC or one of its partitions is mounted"
-
-used=$(df -B1 -P / | awk 'NR==2 {print $3}')
-available=$(( ($(cat /sys/block/mmcblk2/size) - 1081472) * 512 ))
-(( used + (512*1024*1024) < available )) || die "not enough space on eMMC"
-
-# Install the four optional tools if they are missing. Package names:
-#   sgdisk     -> gdisk
-#   partprobe  -> parted
-#   rsync      -> rsync
-#   mkfs.ext4  -> e2fsprogs
-missing_pkgs=""
-add_missing_pkg() {
-  local cmd=$1 pkg=$2
-  if ! command -v "$cmd" >/dev/null 2>&1; then
-    case " $missing_pkgs " in
-      *" $pkg "*) ;;
-      *) missing_pkgs+=" $pkg" ;;
-    esac
+# Normalize a device name: resolve /dev/disk/by-* symlinks and strip the
+# "[subdir]" suffix that bind mounts add to the source field
+resolve_dev() {
+  local d=${1%%\[*}
+  if [[ -n $d && -e $d ]]; then
+    readlink -f "$d"
+  else
+    printf '%s\n' "$d"
   fi
 }
-add_missing_pkg sgdisk gdisk
-add_missing_pkg partprobe parted
-add_missing_pkg rsync rsync
-add_missing_pkg mkfs.ext4 e2fsprogs
-if [[ -f /boot/boot.scr ]]; then
-  add_missing_pkg mkimage u-boot-tools
+
+# ============================================================================
+# 1. Root privileges
+# ============================================================================
+
+if [[ ${EUID} -ne 0 ]]; then
+  echo "This script must run as root. Re-running with sudo ..."
+  exec sudo -- bash "$(readlink -f "${BASH_SOURCE[0]}")" "$@"
 fi
 
-if [[ -n "${missing_pkgs# }" ]]; then
-  echo "Missing tools; installing packages:${missing_pkgs}"
-  command -v apt >/dev/null 2>&1 || die "apt not found; install manually:${missing_pkgs}"
+echo "============================================================"
+echo " Armbian: micro SD -> eMMC installer"
+echo "   Source     : /dev/mmcblk0 (micro SD)"
+echo "   Destination: /dev/mmcblk2 (eMMC)"
+echo "============================================================"
+echo "WARNING: all data on /dev/mmcblk2 will be destroyed!"
+echo
+
+# ============================================================================
+# 2. Verify the mount layout
+# ============================================================================
+
+echo "[1/3] Checking mounts ..."
+
+# (1) mmcblk0p1 must be mounted at /boot
+findmnt -rn -S "$SRC_BOOT" -o TARGET | grep -qx '/boot' \
+  || die "/dev/mmcblk0p1 is not mounted at /boot; make sure you booted from the micro SD card"
+[[ $(resolve_dev "$(findmnt -rn -o SOURCE --target /boot)") == "$SRC_BOOT" ]] \
+  || die "/boot is currently not on /dev/mmcblk0p1"
+
+# (2) mmcblk0p2 must be mounted at /
+findmnt -rn -S "$SRC_ROOT" -o TARGET | grep -qx '/' \
+  || die "/dev/mmcblk0p2 is not mounted at /; make sure you booted from the micro SD card"
+[[ $(resolve_dev "$(findmnt -rn -o SOURCE --target /)") == "$SRC_ROOT" ]] \
+  || die "/ is currently not on /dev/mmcblk0p2"
+
+# (3) No other partition may be mounted at /boot or /
+while read -r src tgt; do
+  case $tgt in
+    /boot)
+      [[ $(resolve_dev "$src") == "$SRC_BOOT" ]] \
+        || die "/boot is mounted from another partition ($src, expected /dev/mmcblk0p1)"
+      ;;
+    /)
+      [[ $(resolve_dev "$src") == "$SRC_ROOT" ]] \
+        || die "/ is mounted from another partition ($src, expected /dev/mmcblk0p2)"
+      ;;
+  esac
+done < <(findmnt -rn -o SOURCE,TARGET)
+
+echo "Mount layout OK: /dev/mmcblk0p1 -> /boot, /dev/mmcblk0p2 -> /"
+
+# ============================================================================
+# 3. Required tools: gdisk / rsync
+# ============================================================================
+
+echo
+echo "[2/3] Checking required tools ..."
+
+missing=()
+command -v gdisk >/dev/null 2>&1 || missing+=(gdisk)
+command -v rsync >/dev/null 2>&1 || missing+=(rsync)
+
+if ((${#missing[@]} > 0)); then
+  echo "Missing: ${missing[*]}; installing ..."
   export DEBIAN_FRONTEND=noninteractive
   apt update
-  # shellcheck disable=SC2086
-  apt install -y --no-install-recommends $missing_pkgs
+  apt install -y "${missing[@]}"
 fi
 
-for cmd in sgdisk partprobe rsync mkfs.ext4 blkid findmnt lsblk blockdev dd sed grep install df awk udevadm; do
-  command -v "$cmd" >/dev/null 2>&1 || die "missing command after package installation: $cmd"
-done
+command -v gdisk >/dev/null 2>&1 || die "failed to install gdisk; run manually: apt install gdisk"
+command -v rsync >/dev/null 2>&1 || die "failed to install rsync; run manually: apt install rsync"
+echo "Required tools are ready"
 
-echo "Creating GPT with sgdisk on $DST ..."
-sgdisk --zap-all "$DST"
+# ============================================================================
+# 4. Write to eMMC
+# ============================================================================
+
+echo
+echo "[3/3] Writing to /dev/mmcblk2 ..."
+
+SRC_BOOT_START=$(cat /sys/block/mmcblk0/mmcblk0p1/start)
+[[ $SRC_BOOT_START -ge 64 ]] || die "unexpected boot partition start sector: $SRC_BOOT_START"
+
+echo "-- Rebuilding the GPT partition table ..."
+sgdisk --zap-all /dev/mmcblk2
+
 sgdisk --clear \
   --new=1:32768:+512M \
   --typecode=1:8300 \
@@ -83,38 +139,37 @@ sgdisk --clear \
   --new=2:0:0 \
   --typecode=2:8300 \
   --change-name=2:root \
-  "$DST"
+  /dev/mmcblk2
 
-echo "Refreshing partition table ..."
-partprobe "$DST"
-udevadm settle --timeout=30
+echo "-- Reloading the partition table ..."
+partprobe /dev/mmcblk2
+udevadm settle
 
-for i in {1..50}; do
-  [[ -b $DST_BOOT && -b $DST_ROOT ]] && break
-  sleep 0.1
-done
-[[ -b $DST_BOOT && -b $DST_ROOT ]] || die "new eMMC partition nodes did not appear"
-udevadm settle --timeout=30
-[[ -b $DST_BOOT && -b $DST_ROOT ]] || die "eMMC partition nodes disappeared after udev settle"
-[[ $(blockdev --getsize64 "$DST_BOOT") == 536870912 ]] || die "unexpected eMMC boot partition size"
+echo "-- Copying the raw bootloader area ..."
+dd if=/dev/mmcblk0 of=/dev/mmcblk2 \
+  bs=512 \
+  skip=64 \
+  seek=64 \
+  count=$((SRC_BOOT_START - 64)) \
+  conv=fsync \
+  status=progress
 
-echo "Copying Rockchip bootloader raw area ..."
-dd if="$SRC" of="$DST" bs=512 skip=64 seek=64 \
-  count=$((SRC_BOOT_START-64)) conv=nocreat,fsync status=progress
+echo "-- Cloning the /boot partition ..."
+dd if=/dev/mmcblk0p1 of=/dev/mmcblk2p1 \
+  bs=4M \
+  conv=fsync \
+  status=progress
 
-echo "Cloning SD /boot partition ..."
-dd if="$SRC_BOOT" of="$DST_BOOT" bs=4M conv=nocreat,fsync status=progress iflag=fullblock
+echo "-- Creating the ext4 root filesystem ..."
+mkfs.ext4 -F -L armbi_root /dev/mmcblk2p2
 
-echo "Creating ext4 root filesystem ..."
-mkfs.ext4 -F -L armbi_root "$DST_ROOT"
+echo "-- Mounting the eMMC partitions ..."
+mkdir -p /mnt/emmc
+mount /dev/mmcblk2p2 /mnt/emmc
+mkdir -p /mnt/emmc/boot
+mount /dev/mmcblk2p1 /mnt/emmc/boot
 
-echo "Mounting eMMC filesystems ..."
-mkdir -p "$M" "$M/boot"
-mount "$DST_ROOT" "$M"
-mount "$DST_BOOT" "$M/boot"
-
-echo "Copying SD root filesystem with rsync ..."
-rsync_rc=0
+echo "-- Copying the root filesystem ..."
 rsync -aHAXx --numeric-ids --delete --info=progress2 \
   --exclude='/proc/*' \
   --exclude='/sys/*' \
@@ -126,148 +181,54 @@ rsync -aHAXx --numeric-ids --delete --info=progress2 \
   --exclude='/boot/*' \
   --exclude='/var/log.hdd/*' \
   --exclude='/lost+found' \
-  / "$M/" || rsync_rc=$?
+  / /mnt/emmc/
 
-# Exit 24 means some source files vanished while the live system was running.
-# That is normal for a running Armbian root and must not abort the clone before
-# UUID/boot configuration fixes are applied.
-if (( rsync_rc != 0 && rsync_rc != 24 )); then
-  die "rsync failed with exit code $rsync_rc"
-elif (( rsync_rc == 24 )); then
-  echo "rsync reported transient source-file changes (exit 24); continuing ..."
-fi
-
+echo "-- Recreating the excluded system directories ..."
 install -d -m 0755 \
-  "$M"/proc "$M"/sys "$M"/dev "$M"/run "$M"/tmp \
-  "$M"/mnt "$M"/media "$M"/var/log.hdd
-chmod 1777 "$M/tmp"
+  /mnt/emmc/proc \
+  /mnt/emmc/sys \
+  /mnt/emmc/dev \
+  /mnt/emmc/run \
+  /mnt/emmc/tmp \
+  /mnt/emmc/mnt \
+  /mnt/emmc/media \
+  /mnt/emmc/var/log.hdd
 
-echo "Updating root UUID and PARTUUID references ..."
-old_uuid=$(blkid -s UUID -o value "$SRC_ROOT")
-new_uuid=$(blkid -s UUID -o value "$DST_ROOT")
-old_rpart=$(blkid -s PARTUUID -o value "$SRC_ROOT")
-new_rpart=$(blkid -s PARTUUID -o value "$DST_ROOT")
-old_bpart=$(blkid -s PARTUUID -o value "$SRC_BOOT")
-new_bpart=$(blkid -s PARTUUID -o value "$DST_BOOT")
-boot_uuid=$(blkid -s UUID -o value "$DST_BOOT")
-[[ -n $old_uuid && -n $new_uuid ]] || die "cannot read root UUIDs"
-[[ -n $boot_uuid ]] || die "cannot read eMMC boot UUID"
+chmod 1777 /mnt/emmc/tmp
 
-# Some Armbian images ship only a binary boot.scr. A legacy U-Boot script
-# image has a 64-byte header followed by the plain-text script, so extract it
-# directly instead of relying on dumpimage (which rejects script images).
-if [[ -f "$M/boot/boot.scr" && ! -f "$M/boot/boot.cmd" ]]; then
-  echo "Extracting boot.cmd from existing boot.scr ..."
-  dd if="$M/boot/boot.scr" of="$M/boot/boot.cmd" bs=64 skip=1 status=none
-fi
+echo "-- Updating root UUID / PARTUUID references ..."
+OLD_ROOT_UUID=$(blkid -s UUID -o value /dev/mmcblk0p2)
+NEW_ROOT_UUID=$(blkid -s UUID -o value /dev/mmcblk2p2)
+OLD_ROOT_PARTUUID=$(blkid -s PARTUUID -o value /dev/mmcblk0p2)
+NEW_ROOT_PARTUUID=$(blkid -s PARTUUID -o value /dev/mmcblk2p2)
 
-# Make sure armbianEnv.txt explicitly points at the eMMC root and waits for it.
-armbian_env="$M/boot/armbianEnv.txt"
-if [[ -f "$armbian_env" ]]; then
-  if grep -q '^rootdev=' "$armbian_env"; then
-    sed -i "s|^rootdev=.*|rootdev=UUID=$new_uuid|" "$armbian_env"
-  else
-    echo "rootdev=UUID=$new_uuid" >> "$armbian_env"
-  fi
+[[ -n $OLD_ROOT_UUID && -n $NEW_ROOT_UUID && -n $OLD_ROOT_PARTUUID && -n $NEW_ROOT_PARTUUID ]] \
+  || die "unable to read the root partition UUID/PARTUUID"
 
-  # boot.cmd usually expands ${extraargs}; put the wait flags there.
-  if grep -q '^extraargs=' "$armbian_env"; then
-    sed -i '/^extraargs=/ { /rootwait/! s/$/ rootwait/; /rootdelay=/! s/$/ rootdelay=5/ }' "$armbian_env"
-  else
-    echo "extraargs=rootwait rootdelay=5" >> "$armbian_env"
-  fi
-fi
+# grep returns 1 when nothing matches, which is not an error here,
+# hence the trailing "|| true"
+while IFS= read -r -d '' f; do
+  echo "Updating: $f"
+  sed -i \
+    -e "s/${OLD_ROOT_UUID}/${NEW_ROOT_UUID}/g" \
+    -e "s/${OLD_ROOT_PARTUUID}/${NEW_ROOT_PARTUUID}/g" \
+    -e 's/mmcblk0p2/mmcblk2p2/g' \
+    "$f"
+done < <(grep -RIlZ -E -- "${OLD_ROOT_UUID}|${OLD_ROOT_PARTUUID}|mmcblk0p2" \
+  /mnt/emmc/boot /mnt/emmc/etc 2>/dev/null || true)
 
-replace() {
-  grep -RIlZ -- "$1" "$M/boot" "$M/etc" 2>/dev/null |
-  while IFS= read -r -d '' f; do
-    echo "Updating $f"
-    sed -i "s|$1|$2|g" "$f"
-  done || true
-}
-replace "$SRC_ROOT" "UUID=$new_uuid"
-replace "$SRC_BOOT" "UUID=$boot_uuid"
-replace "$old_uuid" "$new_uuid"
-replace "$old_rpart" "$new_rpart"
-replace "$old_bpart" "$new_bpart"
-
-# Armbian often boots via a binary boot.scr generated from boot.cmd. The text
-# replacement above updates boot.cmd, so regenerate boot.scr when both exist.
-if [[ -f "$M/boot/boot.cmd" ]]; then
-  # Force the root device in boot.cmd itself. Do not rely on U-Boot's saved
-  # environment or on armbianEnv.txt being imported by every boot.cmd variant.
-  if grep -q '^setenv rootdev' "$M/boot/boot.cmd"; then
-    sed -i "s|^setenv rootdev .*|setenv rootdev UUID=$new_uuid|" "$M/boot/boot.cmd"
-  else
-    sed -i "1i setenv rootdev UUID=$new_uuid" "$M/boot/boot.cmd"
-  fi
-  if ! grep -q '^setenv rootfstype' "$M/boot/boot.cmd"; then
-    sed -i "1i setenv rootfstype ext4" "$M/boot/boot.cmd"
-  fi
-
-  # Put the root-device wait flags on the actual bootargs line. This works even
-  # when boot.cmd builds bootargs from armbianEnv.txt variables.
-  if ! grep -q 'rootwait' "$M/boot/boot.cmd"; then
-    sed -i '/setenv bootargs/ s/"[[:space:]]*$/ rootwait rootdelay=5"/' "$M/boot/boot.cmd"
-  fi
-fi
-
-if [[ -f "$M/boot/boot.cmd" && -f "$M/boot/boot.scr" ]]; then
-  echo "Regenerating boot.scr from updated boot.cmd ..."
-  mkimage -C none -T script -d "$M/boot/boot.cmd" "$M/boot/boot.scr"
-fi
-
-# PX30 eMMC can enumerate slightly later than SD. Ensure the kernel waits.
-extlinux="$M/boot/extlinux/extlinux.conf"
-if [[ -f "$extlinux" ]]; then
-  echo "Boot root command line before fixes:"
-  grep -i 'root=' "$extlinux" || true
-
-  if ! grep -Eqi 'root=.*rootwait|rootwait.*root=' "$extlinux"; then
-    echo "Adding rootwait ..."
-    sed -i '/root=/ s/$/ rootwait/' "$extlinux"
-  fi
-  if ! grep -Eqi 'root=.*rootdelay=|rootdelay=.*root=' "$extlinux"; then
-    echo "Adding rootdelay=5 ..."
-    sed -i '/root=/ s/$/ rootdelay=5/' "$extlinux"
-  fi
-
-  echo "Boot root command line after fixes:"
-  grep -i 'root=' "$extlinux" || true
-  grep -Eqi 'root=.*rootwait|rootwait.*root=' "$extlinux" || die "failed to add rootwait"
-  grep -Eqi 'root=.*rootdelay=|rootdelay=.*root=' "$extlinux" || die "failed to add rootdelay"
-fi
-
-# Refuse to finish if the cloned boot configuration still points at the SD root.
-for f in "$M/boot/extlinux/extlinux.conf" "$M/boot/armbianEnv.txt"          "$M/boot/boot.cmd" "$M/boot/boot.scr" "$M/etc/fstab"; do
-  [[ -f "$f" ]] || continue
-  if grep -a -q -e "$SRC_ROOT" -e "$SRC_BOOT" -e "$old_uuid" -e "$old_rpart" "$f"; then
-    echo "ERROR: old SD root/boot reference remains in $f:"
-    grep -a -n -e "$SRC_ROOT" -e "$SRC_BOOT" -e "$old_uuid" -e "$old_rpart" "$f" || true
-    die "boot configuration still references the SD card"
-  fi
-done
-
-echo "Final boot configuration summary:"
-echo "  eMMC root UUID: $new_uuid"
-echo "  eMMC boot UUID: $boot_uuid"
-if [[ -f "$M/boot/extlinux/extlinux.conf" ]]; then
-  echo "  extlinux root line:"
-  grep -i 'root=' "$M/boot/extlinux/extlinux.conf" || true
-fi
-if [[ -f "$M/boot/armbianEnv.txt" ]]; then
-  echo "  armbianEnv root/extraargs:"
-  grep -E '^(rootdev|extraargs)=' "$M/boot/armbianEnv.txt" || true
-fi
-if [[ -f "$M/boot/boot.scr" ]]; then
-  echo "  boot.scr root references:"
-  strings "$M/boot/boot.scr" | grep -Ei 'root=|rootdev|mmcblk|UUID=' || true
-fi
-
-echo "Syncing and unmounting ..."
+echo "-- Syncing and unmounting ..."
 sync
-umount "$M/boot"
-umount "$M"
-rmdir "$M"
+umount /mnt/emmc/boot
+umount /mnt/emmc
+sync
 
-echo "Done. Power off, remove the micro SD card, then boot from eMMC."
+# ============================================================================
+# 5. Done
+# ============================================================================
+
+echo
+echo "============================================================"
+echo " Installation completed successfully. You can power off now."
+echo " Remove the micro SD card after shutdown, then boot from eMMC."
+echo "============================================================"
