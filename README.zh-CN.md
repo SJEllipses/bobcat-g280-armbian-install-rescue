@@ -7,7 +7,6 @@
 - `armbian_sd_to_emmc.sh` —— 把当前运行的 Armbian 系统从 micro SD 安装到 eMMC。
 - `rescue/` —— maskrom 救援文件，用于把变砖的 eMMC 恢复到可以从 micro SD 引导的状态。
 
-适用镜像：BobcatArmbian280.img.xz（<https://github.com/sicXnull/Bobcat-Armbian/>）
 
 > [!WARNING]
 > 安装脚本会**完全清空 eMMC（`/dev/mmcblk2`）**。
@@ -17,7 +16,7 @@
 
 ### 1.1 适用镜像
 
-<https://github.com/sicXnull/Bobcat-Armbian/>
+BobcatArmbian280.img.xz（<https://github.com/sicXnull/Bobcat-Armbian/>）
 
 ### 1.2 为什么不直接用 `armbian-install`？
 

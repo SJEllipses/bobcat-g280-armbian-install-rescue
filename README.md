@@ -7,7 +7,6 @@ Tools for the **Bobcat G280** (Rockchip PX30):
 - `armbian_sd_to_emmc.sh` — installs the running Armbian system from micro SD to eMMC.
 - `rescue/` — maskrom rescue files that restore a bricked eMMC to a state where the board can boot from micro SD again.
 
-Applicable image: BobcatArmbian280.img.xz (<https://github.com/sicXnull/Bobcat-Armbian/>)
 
 > [!WARNING]
 > The install script completely erases the eMMC (`/dev/mmcblk2`).
@@ -18,7 +17,7 @@ Applicable image: BobcatArmbian280.img.xz (<https://github.com/sicXnull/Bobcat-A
 
 ### 1.1 Supported image
 
-<https://github.com/sicXnull/Bobcat-Armbian/>
+BobcatArmbian280.img.xz（<https://github.com/sicXnull/Bobcat-Armbian/>）
 
 ### 1.2 Why not `armbian-install`?
 
