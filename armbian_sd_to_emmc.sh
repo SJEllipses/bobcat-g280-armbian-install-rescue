@@ -145,6 +145,15 @@ echo "-- Reloading the partition table ..."
 partprobe /dev/mmcblk2
 udevadm settle
 
+# Make sure the kernel really picked up the new partition table. If the old GPT
+# was corrupt, the kernel can keep the old partition sizes, and the dd below
+# would fail with "No space left on device".
+SRC_BOOT_SIZE=$(blockdev --getsize64 /dev/mmcblk0p1)
+DST_BOOT_SIZE=$(blockdev --getsize64 /dev/mmcblk2p1)
+if (( DST_BOOT_SIZE < SRC_BOOT_SIZE )); then
+  die "kernel still uses the old partition table for /dev/mmcblk2p1: ${DST_BOOT_SIZE} bytes, expected ${SRC_BOOT_SIZE}. Run 'partprobe /dev/mmcblk2' or reboot, then retry."
+fi
+
 echo "-- Copying the raw bootloader area ..."
 dd if=/dev/mmcblk0 of=/dev/mmcblk2 \
   bs=512 \
