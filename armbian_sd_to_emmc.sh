@@ -3,8 +3,8 @@
 # Install the currently running Armbian system (booted from micro SD) to eMMC.
 #
 # Usage:
-#     ./install_from_tf.sh          # re-runs itself with sudo if not root
-#     sudo ./install_from_tf.sh
+#     ./armbian_sd_to_emmc.sh          # re-runs itself with sudo if not root
+#     sudo ./armbian_sd_to_emmc.sh
 #
 # WARNING: /dev/mmcblk2 will be completely erased!
 #
